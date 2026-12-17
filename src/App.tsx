@@ -1,10 +1,13 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
-import { floodFill, type RgbaColor } from './floodFill'
+import { getCanvasPoint } from './canvasCoordinates'
+import { createBoundaryMask, floodFill, type RgbaColor } from './floodFill'
 import styles from './App.module.scss'
 
 const ARTWORK_URL = '/assets/seoul-line-art.png'
 const PALETTE = ['#e85d75', '#f5a623', '#f7d154', '#54a874', '#4e91c9', '#8d72b8', '#2d2d2d']
 const DEFAULT_COLOR = PALETTE[0]
+const HISTORY_LIMIT = 20
+const BOUNDARY_THRESHOLD = 180
 
 function hexToRgba(hex: string): RgbaColor {
   const normalized = hex.replace('#', '')
@@ -19,13 +22,24 @@ function hexToRgba(hex: string): RgbaColor {
 function App() {
   const canvasRef = useRef<HTMLCanvasElement>(null)
   const artworkRef = useRef<HTMLImageElement>(null)
+  const originalImageDataRef = useRef<ImageData | null>(null)
+  const boundaryMaskRef = useRef<Uint8Array | null>(null)
+  const undoHistoryRef = useRef<ImageData[]>([])
+  const redoHistoryRef = useRef<ImageData[]>([])
   const [selectedColor, setSelectedColor] = useState(DEFAULT_COLOR)
   const [tolerance, setTolerance] = useState(24)
   const [isReady, setIsReady] = useState(false)
   const [pixelsFilled, setPixelsFilled] = useState(0)
-  const [fillCount, setFillCount] = useState(0)
+  const [historyState, setHistoryState] = useState({ undo: 0, redo: 0 })
 
-  const drawArtwork = useCallback(() => {
+  const syncHistoryState = () => {
+    setHistoryState({
+      undo: Math.max(0, undoHistoryRef.current.length - 1),
+      redo: redoHistoryRef.current.length,
+    })
+  }
+
+  const initializeArtwork = useCallback(() => {
     const canvas = canvasRef.current
     const image = artworkRef.current
     if (!canvas || !image || !image.complete || image.naturalWidth === 0) return
@@ -34,47 +48,107 @@ function App() {
     canvas.height = image.naturalHeight
     const context = canvas.getContext('2d', { willReadFrequently: true })
     if (!context) return
+
     context.drawImage(image, 0, 0)
+    const originalImageData = context.getImageData(0, 0, canvas.width, canvas.height)
+    originalImageDataRef.current = originalImageData
+    boundaryMaskRef.current = createBoundaryMask(originalImageData, BOUNDARY_THRESHOLD)
+    undoHistoryRef.current = [originalImageData]
+    redoHistoryRef.current = []
+    setHistoryState({ undo: 0, redo: 0 })
+    setPixelsFilled(0)
     setIsReady(true)
   }, [])
 
   useEffect(() => {
     const image = artworkRef.current
-    if (!image) return
-    if (image.complete) {
-      drawArtwork()
-    }
-  }, [drawArtwork])
+    if (image?.complete) initializeArtwork()
+  }, [initializeArtwork])
 
   const handleCanvasPointerDown = (event: React.PointerEvent<HTMLCanvasElement>) => {
     const canvas = canvasRef.current
-    if (!canvas || !isReady) return
+    if (!canvas || !isReady || !event.isPrimary || (event.pointerType === 'mouse' && event.button !== 0)) return
+    event.preventDefault()
 
     const bounds = canvas.getBoundingClientRect()
-    const scaleX = canvas.width / bounds.width
-    const scaleY = canvas.height / bounds.height
-    const x = Math.floor((event.clientX - bounds.left) * scaleX)
-    const y = Math.floor((event.clientY - bounds.top) * scaleY)
+    const point = getCanvasPoint(event.clientX, event.clientY, bounds, canvas.width, canvas.height)
+    if (!point) return
+
     const context = canvas.getContext('2d', { willReadFrequently: true })
-    if (!context || x < 0 || y < 0 || x >= canvas.width || y >= canvas.height) return
+    if (!context) return
 
     const imageData = context.getImageData(0, 0, canvas.width, canvas.height)
-    const result = floodFill(imageData, x, y, hexToRgba(selectedColor), {
+    const result = floodFill(imageData, point.x, point.y, hexToRgba(selectedColor), {
       tolerance,
-      boundaryThreshold: 96,
+      boundaryThreshold: BOUNDARY_THRESHOLD,
+      boundaryMask: boundaryMaskRef.current ?? undefined,
+      rejectEdgeConnected: true,
     })
 
-    if (result.changed) {
-      context.putImageData(imageData, 0, 0)
-      setPixelsFilled(result.pixelsFilled)
-      setFillCount((count) => count + 1)
+    if (!result.changed) {
+      setPixelsFilled(0)
+      return
     }
+
+    context.putImageData(imageData, 0, 0)
+    undoHistoryRef.current.push(imageData)
+    if (undoHistoryRef.current.length > HISTORY_LIMIT + 1) undoHistoryRef.current.shift()
+    redoHistoryRef.current = []
+    syncHistoryState()
+    setPixelsFilled(result.pixelsFilled)
   }
 
-  const resetArtwork = () => {
-    drawArtwork()
+  const handleUndo = () => {
+    const canvas = canvasRef.current
+    const context = canvas?.getContext('2d', { willReadFrequently: true })
+    if (!context || undoHistoryRef.current.length <= 1) return
+
+    const current = undoHistoryRef.current.pop()
+    if (!current) return
+    redoHistoryRef.current.push(current)
+    context.putImageData(undoHistoryRef.current.at(-1)!, 0, 0)
+    syncHistoryState()
     setPixelsFilled(0)
-    setFillCount(0)
+  }
+
+  const handleRedo = () => {
+    const canvas = canvasRef.current
+    const context = canvas?.getContext('2d', { willReadFrequently: true })
+    const next = redoHistoryRef.current.pop()
+    if (!context || !next) return
+
+    undoHistoryRef.current.push(next)
+    context.putImageData(next, 0, 0)
+    syncHistoryState()
+    setPixelsFilled(0)
+  }
+
+  const handleReset = () => {
+    const originalImageData = originalImageDataRef.current
+    const canvas = canvasRef.current
+    const context = canvas?.getContext('2d', { willReadFrequently: true })
+    if (!context || !originalImageData || !window.confirm('Reset this illustration and clear your coloring history?')) return
+
+    context.putImageData(originalImageData, 0, 0)
+    undoHistoryRef.current = [originalImageData]
+    redoHistoryRef.current = []
+    syncHistoryState()
+    setPixelsFilled(0)
+  }
+
+  const handleDownload = () => {
+    const canvas = canvasRef.current
+    if (!canvas || !isReady) return
+
+    canvas.toBlob((blob) => {
+      if (!blob) return
+      const url = URL.createObjectURL(blob)
+      const link = document.createElement('a')
+      link.href = url
+      link.download = 'color-my-seoul-hanok-morning.png'
+      link.click()
+      URL.revokeObjectURL(url)
+    }, 'image/png')
   }
 
   return (
@@ -87,14 +161,14 @@ function App() {
             <h1>Color My Seoul</h1>
           </div>
         </div>
-        <span className={styles.phaseBadge}>Phase 01 · Hanok Morning</span>
+        <span className={styles.phaseBadge}>Phase 02 · Hanok Morning</span>
       </header>
 
       <section className={styles.intro}>
         <p className={styles.kicker}>Seoul, in your palette</p>
         <h2>Take a quiet walk through Bukchon.</h2>
         <p className={styles.description}>
-          Choose a color, then tap any enclosed space in the illustration. Your colors stay inside the inked lines.
+          Choose a color, then tap any enclosed space. Your colors stay inside the inked lines, and every step can be undone.
         </p>
       </section>
 
@@ -105,7 +179,7 @@ function App() {
               ref={artworkRef}
               src={ARTWORK_URL}
               alt="Black and white line art of a Seoul hanok neighborhood"
-              onLoad={drawArtwork}
+              onLoad={initializeArtwork}
               className={styles.hiddenImage}
             />
             <canvas
@@ -118,7 +192,7 @@ function App() {
           </div>
           <div className={styles.canvasMeta}>
             <span>Illustration 01</span>
-            <span>{fillCount} {fillCount === 1 ? 'area' : 'areas'} colored</span>
+            <span>{historyState.undo} {historyState.undo === 1 ? 'action' : 'actions'} colored</span>
           </div>
         </div>
 
@@ -164,12 +238,18 @@ function App() {
             <p className={styles.helperText}>Higher values include softer anti-aliased edges.</p>
           </div>
 
+          <div className={styles.actionRow} aria-label="Canvas actions">
+            <button type="button" className={styles.actionButton} onClick={handleUndo} disabled={historyState.undo === 0}>Undo</button>
+            <button type="button" className={styles.actionButton} onClick={handleRedo} disabled={historyState.redo === 0}>Redo</button>
+            <button type="button" className={`${styles.actionButton} ${styles.downloadButton}`} onClick={handleDownload} disabled={!isReady}>Download PNG</button>
+          </div>
+
           <div className={styles.tip}>
             <span className={styles.tipIcon} aria-hidden="true">✦</span>
             <p><strong>Little tip</strong> Tap the pale spaces, not the dark ink. Try the roof tiles first.</p>
           </div>
 
-          <button type="button" className={styles.resetButton} onClick={resetArtwork}>Reset illustration</button>
+          <button type="button" className={styles.resetButton} onClick={handleReset} disabled={!isReady}>Reset illustration</button>
           {pixelsFilled > 0 && <p className={styles.fillFeedback}>{pixelsFilled.toLocaleString()} pixels colored just now.</p>}
         </aside>
       </section>
@@ -177,7 +257,7 @@ function App() {
       <footer className={styles.footer}>
         <span>Made for slow mornings in Seoul</span>
         <span aria-hidden="true">✿</span>
-        <span>Canvas study · Phase 01</span>
+        <span>Canvas study · Phase 02</span>
       </footer>
     </main>
   )

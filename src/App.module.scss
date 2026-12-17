@@ -244,6 +244,51 @@ output {
   letter-spacing: 0.02em;
 }
 
+.actionRow {
+  display: grid;
+  grid-template-columns: repeat(2, 1fr);
+  gap: 8px;
+}
+
+.actionButton {
+  min-height: 38px;
+  padding: 9px 10px;
+  border: 1px solid var(--ink);
+  background: transparent;
+  color: var(--ink);
+  font-family: var(--sans-font);
+  font-size: 0.64rem;
+  font-weight: 800;
+  letter-spacing: 0.06em;
+  text-transform: uppercase;
+  cursor: pointer;
+}
+
+.actionButton:hover:not(:disabled) {
+  background: var(--ink);
+  color: var(--paper);
+}
+
+.actionButton:disabled,
+.resetButton:disabled {
+  border-color: var(--border);
+  color: var(--muted);
+  cursor: not-allowed;
+  opacity: 0.55;
+}
+
+.downloadButton {
+  grid-column: 1 / -1;
+  background: var(--ink);
+  color: var(--paper);
+}
+
+.downloadButton:hover:not(:disabled) {
+  background: var(--accent);
+  border-color: var(--accent);
+  color: var(--paper);
+}
+
 .tip {
   display: flex;
   gap: 12px;
@@ -281,6 +326,7 @@ output {
   text-transform: uppercase;
   cursor: pointer;
 }
+
 
 .resetButton:hover {
   color: var(--accent);
